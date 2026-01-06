@@ -928,7 +928,7 @@ const App = () => {
 
     return (
         <div className="w-full h-[100dvh] flex justify-center bg-[#f3f4f6] overflow-hidden">
-            <div className="w-full h-full bg-white relative flex flex-col transition-all duration-300">
+<div className="w-full sm:max-w-md md:max-w-lg h-full bg-white relative flex flex-col shadow-2xl transition-all duration-300">
                 {view === 'landing' && <LandingView onPlay={handlePlayClick} leaderboardVisible={settings.isLbVisible} leaderboardData={leaderboardData} />}
                 {view === 'intro' && <IntroView playerName={playerName} onSelect={handleDestSelect} onBack={goHome} />}
                 {view === 'game' && destination && <GameView playerName={playerName} destination={destination} settings={settings} onExit={goHome} onFinish={() => {}} />}
