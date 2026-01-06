@@ -226,18 +226,52 @@ const database = firebase.database();
         await newScoreRef.set(entry);
     },
 
-    // Keeping local stats for the individual player
-    getStats: () => {
-        const data = localStorage.getItem('packngo_global_stats_v1');
-        return data ? JSON.parse(data) : { lifetimeWins: 0, totalGamesPlayed: 0 };
+
+// NEW: Subscribe to Global Stats
+    subscribeToGlobalStats: (callback) => {
+        const statsRef = database.ref('globalStats');
+        statsRef.on('value', (snapshot) => {
+            const data = snapshot.val();
+            callback(data || { lifetimeWins: 0, totalGamesPlayed: 0 });
+        });
+        return () => statsRef.off();
     },
 
-    incrementStats: (won) => {
-        const stats = LeaderboardService.getStats();
-        stats.totalGamesPlayed += 1;
-        if (won) stats.lifetimeWins += 1;
-        localStorage.setItem('packngo_global_stats_v1', JSON.stringify(stats));
+    // NEW: Increment Global Stats in Firebase
+    incrementGlobalStats: async (won) => {
+        const statsRef = database.ref('globalStats');
+        await statsRef.transaction((currentStats) => {
+            if (currentStats === null) {
+                return { lifetimeWins: won ? 1 : 0, totalGamesPlayed: 1 };
+            }
+            return {
+                lifetimeWins: currentStats.lifetimeWins + (won ? 1 : 0),
+                totalGamesPlayed: currentStats.totalGamesPlayed + 1
+            };
+        });
     },
+
+    // NEW: Reset Global Stats
+    resetGlobalStats: async () => {
+        if(confirm("This will reset the UNIVERSAL game counter. Continue?")) {
+            await database.ref('globalStats').set({ lifetimeWins: 0, totalGamesPlayed: 0 });
+        }
+    },
+
+
+logGameAttempt: async (entry) => {
+        const logsRef = database.ref('gameLogs').push();
+        await logsRef.set(entry);
+    },
+
+
+getAllGameLogs: async () => {
+        const snapshot = await database.ref('gameLogs').once('value');
+        const data = snapshot.val();
+        // Converts the Firebase object into an array for the CSV generator
+        return data ? Object.values(data) : [];
+    },
+
 
     resetAll: async () => {
         if(confirm("This will wipe the GLOBAL leaderboard for everyone. Continue?")) {
@@ -589,32 +623,49 @@ const database = firebase.database();
                 }
             };
 
-            const handleFinish = async (isWin, timeOut) => {
-                setSuccess(isWin);
-                const endTime = Date.now();
-                const duration = endTime - startTime;
-                setFinalTimeMs(duration);
-                setGameState('finished');
-                if (isWin) audio.finish(); else audio.timesUp();
-                LeaderboardService.incrementStats(isWin);
-                if (isWin) {
-                setIsSubmitting(true);
-                const genId = typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).substring(2);
-                const entry = {
-                    id: genId,
-                    name: playerName,
-                    destId: destination.id,
-                    timeMs: duration,
-                    timestamp: new Date().toISOString()
-                };
-                await LeaderboardService.submitScore(entry);
-                onFinish();
-                setIsSubmitting(false);
-                } else {
-                    onFinish();
-                }
-            };
+const handleFinish = async (isWin, timeOut) => {
+    // 1. Prepare the log data for EVERY attempt
+    const gameAttempt = {
+        name: playerName,
+        destination: destination.name,
+        result: isWin ? "WIN" : (timeOut ? "TIMEOUT" : "TOO MANY MISTAKES"),
+        timeMs: Math.floor(Date.now() - startTime),
+        mistakes: wrongs,
+        timestamp: new Date().toISOString()
+    };
 
+// 2. Log to the universal "gameLogs" node
+    LeaderboardService.logGameAttempt(gameAttempt);
+
+    // 3. Update UI states
+    setSuccess(isWin);
+    const duration = Date.now() - startTime;
+    setFinalTimeMs(duration);
+    setGameState('finished');
+    
+    if (isWin) audio.finish(); else audio.timesUp();
+
+    // 4. Update Universal Counter
+    LeaderboardService.incrementGlobalStats(isWin);
+
+    // 5. If it's a win, handle Leaderboard submission
+    if (isWin) {
+        setIsSubmitting(true);
+        const genId = typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).substring(2);
+        const entry = {
+            id: genId,
+            name: playerName,
+            destId: destination.id,
+            timeMs: duration,
+            timestamp: new Date().toISOString()
+        };
+        await LeaderboardService.submitScore(entry);
+        onFinish();
+        setIsSubmitting(false);
+    } else {
+        onFinish();
+    }
+};
             const handlePromoTransition = (action) => {
                 if (!settings.showPromo) {
                     action();
@@ -796,38 +847,29 @@ const App = () => {
 
     // 2. Single Sync Effect for Leaderboard and Settings
     useEffect(() => {
-        const unsubscribeLB = LeaderboardService.subscribeToLeaderboard((data) => {
-            setLeaderboardData(data);
-        });
+    const unsubscribeLB = LeaderboardService.subscribeToLeaderboard((data) => {
+        setLeaderboardData(data);
+    });
 
-        // Listen for Global Settings from Firebase
-        const settingsRef = database.ref('gameSettings');
-        settingsRef.on('value', (snapshot) => {
-            const remoteSettings = snapshot.val();
-            if (remoteSettings) {
-                setSettings(remoteSettings);
-            } else {
-                // Initial Seed: Only runs if Firebase is totally empty
-                const defaults = {
-                    secretCode: 'admin',
-                    maxWrongPicks: 4,
-                    itemsToPack: 5,
-                    isLbVisible: true,
-                    idleTimeoutEnabled: true,
-                    gameDuration: 20,
-                    showPromo: true 
-                };
-                settingsRef.set(defaults);
-            }
-        });
+    // NEW: Replace local storage fetch with this Firebase listener
+    const unsubscribeStats = LeaderboardService.subscribeToGlobalStats((data) => {
+        setStats(data);
+    });
 
-        setStats(LeaderboardService.getStats());
+    const settingsRef = database.ref('gameSettings');
+    settingsRef.on('value', (snapshot) => {
+        const remoteSettings = snapshot.val();
+        if (remoteSettings) {
+            setSettings(remoteSettings);
+        }
+    });
 
-        return () => {
-            unsubscribeLB();
-            settingsRef.off();
-        };
-    }, []);
+    return () => {
+        unsubscribeLB();
+        unsubscribeStats(); // Added cleanup
+        settingsRef.off();
+    };
+}, []);
 
     // 3. Helper: Push changes to Firebase (All devices will then auto-update)
     const updateGlobalSettings = (newSettings) => {
@@ -857,19 +899,32 @@ const App = () => {
         if (dest) { setDestination(dest); setView('game'); }
     };
 
-    const downloadExcel = () => {
-        if (!leaderboardData.length) { alert("No data to download."); return; }
-        const headers = ['ID,Name,Destination,Time(ms),Date'];
-        const rows = leaderboardData.map(e => `${e.id},"${e.name}",${e.destId},${e.timeMs},"${e.timestamp}"`);
-        const csvContent = "data:text/csv;charset=utf-8," + [headers, ...rows].join("\n");
-        const encodedUri = encodeURI(csvContent);
-        const link = document.createElement("a");
-        link.setAttribute("href", encodedUri);
-        link.setAttribute("download", "packngo_leaderboard.csv");
-        document.body.appendChild(link);
-        link.click();
-        document.body.removeChild(link);
-    };
+    const downloadExcel = async () => {
+    // Fetch ALL logs from Firebase instead of just using local leaderboard state
+    const allLogs = await LeaderboardService.getAllGameLogs();
+    
+    if (!allLogs.length) { 
+        alert("No game data found in the cloud."); 
+        return; 
+    }
+
+    // Define headers for the full data set
+    const headers = ['Name,Destination,Result,Time(ms),Mistakes,Date'];
+    
+    // Format the rows using the data from gameLogs
+    const rows = allLogs.map(e => 
+        `"${e.name}","${e.destination}",${e.result},${e.timeMs},${e.mistakes},"${e.timestamp}"`
+    );
+    
+    const csvContent = "data:text/csv;charset=utf-8," + [headers, ...rows].join("\n");
+    const encodedUri = encodeURI(csvContent);
+    const link = document.createElement("a");
+    link.setAttribute("href", encodedUri);
+    link.setAttribute("download", `all_games_export_${new Date().toISOString().split('T')[0]}.csv`);
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+};
 
     return (
         <div className="w-full h-[100dvh] flex justify-center bg-[#f3f4f6] overflow-hidden">
@@ -948,7 +1003,12 @@ const App = () => {
                                     <button onClick={downloadExcel} className="w-full flex items-center justify-center gap-2 py-3 bg-green-100 text-green-800 rounded-lg border border-green-300"><Download size={18}/> Export CSV</button>
                                     
                                     {/* Reinstate: Reset Game Counter */}
-                                    <button onClick={() => { if(confirm('Reset your personal stats?')) { localStorage.removeItem('packngo_global_stats_v1'); setStats({lifetimeWins:0, totalGamesPlayed:0}); } }} className="w-full py-2 border-2 border-gray-200 text-gray-600 rounded-lg text-xs">Reset Personal Stats</button>
+<button 
+    onClick={() => LeaderboardService.resetGlobalStats()} 
+    className="w-full py-2 border-2 border-gray-200 text-gray-600 rounded-lg text-xs"
+>
+    Reset Universal Game Counter
+</button>
                                     
                                     <button onClick={() => { if(confirm('Wipe Global Leaderboard?')) LeaderboardService.resetAll().then(() => setLeaderboardData([])); }} className="w-full py-2 border-2 border-red-100 text-red-500 rounded-lg text-xs">Reset Global Leaderboard</button>
                                 </div>
